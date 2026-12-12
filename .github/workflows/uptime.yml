@@ -1,11 +1,16 @@
 # Uptime alert: checks the live app every 15 minutes.
 # If the site or the database is down, the run fails and GitHub emails the repository owner.
+# To test the alert, use "Run workflow" with a URL that does not work.
 name: Uptime check
 
 on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      url:
+        description: "URL to check (leave as is for the real check)"
+        default: "https://secure-booking-mocha.vercel.app/api/health"
 
 permissions:
   contents: read
@@ -14,14 +19,16 @@ jobs:
   health:
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    env:
+      URL: ${{ inputs.url || 'https://secure-booking-mocha.vercel.app/api/health' }}
     steps:
       - name: Check /api/health
         run: |
-          URL="https://secure-booking-mocha.vercel.app/api/health"
           for attempt in 1 2 3; do
             BODY=$(curl -fsS --max-time 20 "$URL") && echo "$BODY" | grep -q '"status":"ok"' && {
               echo "UP: $BODY"; echo "UP: $BODY" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
             echo "Attempt $attempt failed: ${BODY:-no response}"; sleep 20
           done
           echo "::error::Site DOWN or degraded: $URL"
+          echo "DOWN: $URL" >> "$GITHUB_STEP_SUMMARY"
           exit 1
