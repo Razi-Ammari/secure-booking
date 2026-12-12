@@ -1,0 +1,71 @@
+# Nightly database backup: dump Neon Postgres, prove the dump restores, encrypt it, keep it 14 days.
+# Needs two repository secrets: DATABASE_URL and BACKUP_PASSPHRASE.
+name: Database backup
+
+on:
+  schedule:
+    - cron: "30 2 * * *"   # every day at 02:30 UTC
+  workflow_dispatch:        # "Run workflow" button for manual backups
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      restore-test:          # throwaway Postgres used only to test the restore
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+    steps:
+      - name: Check secrets are set
+        run: |
+          if [ -z "$DATABASE_URL" ] || [ -z "$BACKUP_PASSPHRASE" ]; then
+            echo "::error::Add DATABASE_URL and BACKUP_PASSPHRASE in Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+
+      - name: Dump the database
+        run: |
+          STAMP=$(date -u +%Y-%m-%dT%H%MZ)
+          echo "STAMP=$STAMP" >> "$GITHUB_ENV"
+          docker run --rm -e DATABASE_URL postgres:18-alpine \
+            sh -c 'pg_dump "$DATABASE_URL" --no-owner --no-privileges' > backup.sql
+          grep -q "CREATE TABLE public.bookings" backup.sql || { echo "::error::bookings table missing from dump"; exit 1; }
+          echo "Dump size: $(wc -c < backup.sql) bytes"
+
+      - name: Test the restore
+        env:
+          PGPASSWORD: test
+        run: |
+          docker run --rm --network host -e PGPASSWORD -v "$PWD:/w" postgres:18-alpine \
+            psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -q -f /w/backup.sql
+          ROWS=$(docker run --rm --network host -e PGPASSWORD postgres:18-alpine \
+            psql -h 127.0.0.1 -U postgres -tAc "SELECT count(*) FROM bookings")
+          echo "Restore OK: $ROWS booking(s) restored into a fresh database"
+          echo "### Backup $STAMP: restore test passed ($ROWS bookings)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt (AES-256) and remove the plain copy
+        run: |
+          gzip -9 backup.sql
+          gpg --batch --yes --symmetric --cipher-algo AES256 --pinentry-mode loopback \
+            --passphrase "$BACKUP_PASSPHRASE" -o "booking-db-$STAMP.sql.gz.gpg" backup.sql.gz
+          shred -u backup.sql.gz
+
+      - name: Keep the encrypted backup for 14 days
+        uses: actions/upload-artifact@v4
+        with:
+          name: booking-db-${{ env.STAMP }}
+          path: booking-db-*.sql.gz.gpg
+          retention-days: 14
+          if-no-files-found: error
